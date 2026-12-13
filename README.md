@@ -139,10 +139,10 @@ instead; they delegate to the same `const fn` that populates the LUT.
 
 ## Properties verified by the test suite
 
-- All 13 fixtures in [`docs/audio/g711/fixtures/`](../../docs/audio/g711/fixtures/)
-  are CI-gated at `Tier::BitExact`: every fixture round-trips at
-  100.0000% sample-exact (RMS 0.000, max |diff| 0) on both debug and
-  release. Covers A-law / µ-law × mono / stereo / 8 ch, 8 kHz /
+- With the separate `docs/audio/g711/fixtures/` checkout, run
+  `cargo test -p oxideav-g711 --test docs_corpus -- --ignored` to check
+  all 13 fixtures for sample-exact output. The corpus covers
+  A-law / µ-law × mono / stereo / 8 ch, 8 kHz /
   16 kHz, silence + DC saturation extremes, full-range sine sweeps,
   RIFF WAVE + Sun .au container dispatch, and the containerless raw
   vs. WAV equivalence pair.
