@@ -1,3 +1,6 @@
+//! Run with `cargo test --test docs_corpus -- --ignored` after staging
+//! the separate `docs/audio/g711/fixtures` corpus. Missing inputs fail the run.
+//!
 //! Integration tests against the `docs/audio/g711/fixtures/` corpus.
 //!
 //! Each fixture under `../../docs/audio/g711/fixtures/<name>/` ships:
@@ -19,29 +22,7 @@
 //! 3. Parse `expected.wav` to get the reference S16 PCM data chunk.
 //! 4. Report per-channel RMS error and overall match percentage.
 //!
-//! Tiering:
-//! * `Tier::BitExact` — must match the reference exactly. CI fails on
-//!   any divergence. G.711 is a per-byte LUT so once the container
-//!   parsing is right, every fixture lands here.
-//! * `Tier::ReportOnly` — log the deltas without failing CI. New or
-//!   under-investigation fixtures start here and graduate to
-//!   `BitExact` once they're shown to be clean.
-//! * `Tier::Ignored` — skipped (e.g. if the docs corpus isn't present
-//!   in the CI checkout).
-//!
-//! **r218 promotion**: every fixture in the corpus was confirmed to
-//! produce 100.0000% bit-exact PCM (RMS 0.000, max |diff| 0,
-//! length-match true) on both debug and release builds across r217.
-//! All 13 corpus tests are now `Tier::BitExact` — any future
-//! regression in either the per-sample LUT, the trait-surface
-//! framing, or the in-test container parsers will fail CI. The
-//! ReportOnly tier remains in the enum for any future fixture added
-//! under investigation.
-//!
-//! Note: `oxideav-g711` is its own repository and `docs/` is checked
-//! into the workspace umbrella, NOT into this crate's checkout. When
-//! the fixtures are missing the test logs `skip <name>: missing ...`
-//! and returns success, so the CI gate stays clean for both layouts.
+//! Check the entire decoded stream against the reference, sample for sample.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,11 +36,6 @@ use oxideav_g711::register_codecs;
 // Fixture path resolution
 // ---------------------------------------------------------------------------
 
-/// Locate `docs/audio/g711/fixtures/<name>/`. When the test runs as
-/// part of the umbrella workspace, CWD is the crate root and the docs
-/// live two levels up at `../../docs/`. When the standalone
-/// oxideav-g711 repo is checked out alone (CI), `../../docs/` is
-/// absent and every fixture access skips gracefully.
 fn fixture_dir(name: &str) -> PathBuf {
     PathBuf::from("../../docs/audio/g711/fixtures").join(name)
 }
@@ -190,118 +166,53 @@ fn parse_au(
     Ok((alias, ch, sr, payload))
 }
 
-/// Parse a fixture `input.*` into a G711Stream. The on-disk container
-/// (.wav / .au / .raw) is auto-detected; raw inputs need explicit
-/// metadata which the caller must supply.
-fn load_input(dir: &Path, raw_meta: Option<(&'static str, u16, u32)>) -> Option<G711Stream> {
-    // Search order: wav > au > raw. Notes.md fixtures reference these
-    // by name so we accept whichever is present.
-    let try_path = |name: &str| -> Option<Vec<u8>> {
-        let p = dir.join(name);
-        fs::read(&p).ok()
-    };
-    if let Some(bytes) = try_path("input.wav") {
-        let (tag, ch, sr, bps, data) = match parse_wav(&bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("  load_input: parse_wav failed: {e}");
-                return None;
-            }
-        };
-        if bps != 8 {
-            eprintln!("  load_input: input.wav bits_per_sample={bps}, expected 8 for G.711");
-            return None;
-        }
-        let alias: &'static str = match tag {
-            0x0006 => "pcm_alaw",
-            0x0007 => "pcm_mulaw",
-            other => {
-                eprintln!(
-                    "  load_input: input.wav format_tag=0x{other:04x}, expected 0x0006/0x0007"
-                );
-                return None;
-            }
-        };
-        return Some(G711Stream {
-            codec_alias: alias,
-            sample_rate: sr,
-            channels: ch,
-            payload: data,
-        });
-    }
-    if let Some(bytes) = try_path("input.au") {
-        let (alias, ch, sr, payload) = match parse_au(&bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("  load_input: parse_au failed: {e}");
-                return None;
-            }
-        };
-        return Some(G711Stream {
-            codec_alias: alias,
-            sample_rate: sr,
-            channels: ch,
-            payload,
-        });
-    }
-    if let Some(bytes) = try_path("input.raw") {
-        let (alias, ch, sr) = raw_meta.expect(
-            "raw fixture requires explicit (alias, channels, sample_rate) — \
-             no container to read it from",
-        );
-        return Some(G711Stream {
-            codec_alias: alias,
-            sample_rate: sr,
-            channels: ch,
-            payload: bytes,
-        });
-    }
-    None
+enum Input {
+    Wav,
+    Au,
+    RawAlaw,
 }
 
-/// Read a reference PCM fixture (S16LE, interleaved). The corpus
-/// stores these as RIFF WAVE files; we re-use parse_wav.
-fn load_expected_pcm(path: &Path) -> Option<PcmS16> {
-    let bytes = fs::read(path).ok()?;
-    let (tag, ch, sr, bps, data) = match parse_wav(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("  load_expected_pcm: parse_wav failed: {e}");
-            return None;
+fn read(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn load_input(dir: &Path, kind: Input) -> G711Stream {
+    let (codec_alias, channels, sample_rate, payload) = match kind {
+        Input::Wav => {
+            let (tag, ch, sr, bps, data) =
+                parse_wav(&read(&dir.join("input.wav"))).expect("input WAV");
+            assert_eq!(bps, 8, "expected 8-bit G.711 samples");
+            let alias = match tag {
+                6 => "pcm_alaw",
+                7 => "pcm_mulaw",
+                _ => panic!("unexpected G.711 format tag {tag:#x}"),
+            };
+            (alias, ch, sr, data)
         }
+        Input::Au => parse_au(&read(&dir.join("input.au"))).expect("input AU"),
+        Input::RawAlaw => ("pcm_alaw", 1, 8_000, read(&dir.join("input.raw"))),
     };
-    if tag != 0x0001 {
-        eprintln!(
-            "  load_expected_pcm: expected.wav format_tag=0x{tag:04x}, expected 0x0001 (PCM)"
-        );
-        return None;
+    G711Stream {
+        codec_alias,
+        channels,
+        sample_rate,
+        payload,
     }
-    if bps != 16 {
-        eprintln!("  load_expected_pcm: expected.wav bits_per_sample={bps}, expected 16");
-        return None;
+}
+
+fn load_expected_pcm(path: &Path) -> PcmS16 {
+    let (tag, channels, sample_rate, bps, bytes) = parse_wav(&read(path)).expect("reference WAV");
+    assert_eq!((tag, bps), (1, 16), "expected signed 16-bit PCM");
+    PcmS16 {
+        sample_rate,
+        channels,
+        bytes,
     }
-    Some(PcmS16 {
-        sample_rate: sr,
-        channels: ch,
-        bytes: data,
-    })
 }
 
 // ---------------------------------------------------------------------------
 // Decode + score
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-enum Tier {
-    /// Must decode bit-exactly — any divergence fails CI. Promote
-    /// fixtures here once CI confirms 100.00% match in `ReportOnly`
-    /// mode.
-    BitExact,
-    /// Currently divergent or under investigation; logged but does not
-    /// gate CI. All fixtures start here per the brief.
-    ReportOnly,
-}
 
 struct PerChannel {
     /// Number of samples in this channel.
@@ -400,69 +311,23 @@ fn compare_per_channel(our_s16: &[u8], ref_s16: &[u8], channels: u16) -> Vec<Per
     out
 }
 
-struct CorpusCase {
-    /// Fixture directory name under `docs/audio/g711/fixtures/`.
-    name: &'static str,
-    /// Tier — controls whether divergence fails the test.
-    tier: Tier,
-    /// Where to look for the expected PCM. Most fixtures use
-    /// `expected.wav`; the containerless pair also has
-    /// `expected_from_raw.wav` for the raw-input branch.
-    expected_filename: &'static str,
-    /// For raw inputs only (no container header to derive metadata
-    /// from): (codec_alias, channels, sample_rate).
-    raw_meta: Option<(&'static str, u16, u32)>,
-}
-
-fn evaluate(case: &CorpusCase) {
-    let dir = fixture_dir(case.name);
-    let stream = match load_input(&dir, case.raw_meta) {
-        Some(s) => s,
-        None => {
-            eprintln!(
-                "skip {}: no input.{{wav,au,raw}} found in {}",
-                case.name,
-                dir.display()
-            );
-            return;
-        }
+fn evaluate(name: &str, kind: Input) {
+    let dir = fixture_dir(name);
+    let expected_file = match kind {
+        Input::RawAlaw => "expected_from_raw.wav",
+        _ => "expected.wav",
     };
-    let expected_path = dir.join(case.expected_filename);
-    let expected = match load_expected_pcm(&expected_path) {
-        Some(e) => e,
-        None => {
-            eprintln!(
-                "skip {}: missing or unreadable {}",
-                case.name,
-                expected_path.display()
-            );
-            return;
-        }
-    };
-
-    if expected.sample_rate != stream.sample_rate || expected.channels != stream.channels {
-        eprintln!(
-            "[{:?}] {}: container/expected metadata mismatch (input {} ch @ {} Hz, \
-             expected {} ch @ {} Hz)",
-            case.tier,
-            case.name,
-            stream.channels,
-            stream.sample_rate,
-            expected.channels,
-            expected.sample_rate
-        );
-    }
-
-    let our_s16 = match decode_stream(&stream) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[{:?}] {}: decoder error: {e}", case.tier, case.name);
-            match case.tier {
-                Tier::BitExact => panic!("{}: decoder error: {e}", case.name),
-                Tier::ReportOnly => return,
-            }
-        }
-    };
+    let stream = load_input(&dir, kind);
+    let expected = load_expected_pcm(&dir.join(expected_file));
+    assert!(stream.sample_rate > 0 && stream.channels > 0);
+    assert_eq!(
+        stream.sample_rate, expected.sample_rate,
+        "{name}: sample rate"
+    );
+    assert_eq!(stream.channels, expected.channels, "{name}: channels");
+    assert!(!expected.bytes.is_empty(), "{name}: empty reference");
+    assert_eq!(expected.bytes.len() % (2 * usize::from(stream.channels)), 0);
+    let our_s16 = decode_stream(&stream).unwrap_or_else(|e| panic!("{name}: {e}"));
 
     let stats = compare_per_channel(&our_s16, &expected.bytes, stream.channels);
 
@@ -483,269 +348,110 @@ fn evaluate(case: &CorpusCase) {
         total_exact += st.exact;
         overall_max_abs = overall_max_abs.max(st.max_abs_diff);
     }
-    let overall_pct = if total_n == 0 {
-        100.0
-    } else {
-        total_exact as f64 / total_n as f64 * 100.0
-    };
-    let length_match = our_s16.len() == expected.bytes.len();
-    eprintln!(
-        "[{:?}] {}: {}/{} samples exact ({:.4}%), max |diff|={}, length-match={}",
-        case.tier, case.name, total_exact, total_n, overall_pct, overall_max_abs, length_match
+    let overall_pct = total_exact as f64 / total_n as f64 * 100.0;
+    assert_eq!(
+        our_s16.len(),
+        expected.bytes.len(),
+        "{name}: length mismatch"
     );
-
-    match case.tier {
-        Tier::BitExact => {
-            assert!(
-                length_match,
-                "{}: length mismatch (our {} bytes, expected {} bytes)",
-                case.name,
-                our_s16.len(),
-                expected.bytes.len()
-            );
-            assert_eq!(
-                total_exact, total_n,
-                "{}: not bit-exact (max |diff|={}, {:.4}% match)",
-                case.name, overall_max_abs, overall_pct
-            );
-        }
-        Tier::ReportOnly => {
-            // Don't fail. Report-only fixtures graduate to BitExact
-            // once we've confirmed they round-trip cleanly.
-            let _ = overall_pct;
-        }
-    }
+    assert_eq!(
+        total_n * 2,
+        expected.bytes.len(),
+        "{name}: incomplete comparison"
+    );
+    assert_eq!(
+        total_exact, total_n,
+        "{name}: max |diff|={overall_max_abs}, {overall_pct:.4}% match"
+    );
 }
 
-// ---------------------------------------------------------------------------
-// Per-fixture tests — every entry maps 1:1 to a directory under
-// docs/audio/g711/fixtures/. All entries below are `Tier::BitExact`
-// after the r218 promotion: every fixture was confirmed to land at
-// 100.0000% sample-exact match on r217 (RMS 0.000, max |diff| 0,
-// length-match true), so any future divergence is a real bug in the
-// per-byte LUT, the trait-surface framing, or the in-test container
-// parsers and CI catches it immediately. The driver still skips
-// gracefully when the fixture corpus isn't present (standalone CI
-// checkout — `docs/audio/g711/fixtures/` lives in the workspace
-// umbrella, not in this crate's standalone checkout). New fixtures
-// added under investigation may start at `Tier::ReportOnly` and
-// graduate once a CI run pins them at 100.0000%.
-// ---------------------------------------------------------------------------
-
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_alaw_mono_16000_0_5s() {
-    evaluate(&CorpusCase {
-        name: "alaw-mono-16000-0.5s",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("alaw-mono-16000-0.5s", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_alaw_mono_8000_1s() {
-    evaluate(&CorpusCase {
-        name: "alaw-mono-8000-1s",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("alaw-mono-8000-1s", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_alaw_stereo_8000_0_5s() {
-    evaluate(&CorpusCase {
-        name: "alaw-stereo-8000-0.5s",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("alaw-stereo-8000-0.5s", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_mulaw_mono_8000_1s() {
-    evaluate(&CorpusCase {
-        name: "mulaw-mono-8000-1s",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("mulaw-mono-8000-1s", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_silence_alaw() {
-    evaluate(&CorpusCase {
-        name: "silence-alaw",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("silence-alaw", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_silence_mulaw() {
-    evaluate(&CorpusCase {
-        name: "silence-mulaw",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("silence-mulaw", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_dc_positive_alaw() {
-    evaluate(&CorpusCase {
-        name: "dc-positive-alaw",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("dc-positive-alaw", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_dc_negative_alaw() {
-    evaluate(&CorpusCase {
-        name: "dc-negative-alaw",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("dc-negative-alaw", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_sine_1khz_alaw_0_5s() {
     // Bonus fixture present in docs/audio/g711/fixtures/ — 1 kHz sine
     // exercises a wider segment / quant range than the canonical
     // 440 Hz tone in alaw-mono-8000-1s.
-    evaluate(&CorpusCase {
-        name: "sine-1khz-alaw-0.5s",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("sine-1khz-alaw-0.5s", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_sine_1khz_mulaw_0_5s() {
     // Bonus fixture, µ-law twin of the 1 kHz A-law sine above.
-    evaluate(&CorpusCase {
-        name: "sine-1khz-mulaw-0.5s",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("sine-1khz-mulaw-0.5s", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_au_container_mulaw() {
     // Sun .au container with µ-law payload — proves the codeword
     // layout in `.au` data chunks is identical to the WAV variant
     // (the .au header carries the same (codec, channels, rate) triple
     // and nothing decode-relevant beyond it).
-    evaluate(&CorpusCase {
-        name: "au-container-mulaw",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("au-container-mulaw", Input::Au);
 }
 
 // containerless-raw-alaw-vs-wav-pair ships TWO inputs that should
 // produce identical PCM:
 //   * input.wav (RIFF/WAVE-wrapped)  -> expected.wav
 //   * input.raw (no container)      -> expected_from_raw.wav
-// We split into two tests. `load_input` prefers wav over raw, so the
-// raw branch lives in its own subdirectory-less path: we delegate
-// the raw load explicitly via `raw_meta` and a custom evaluator.
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_containerless_raw_alaw_vs_wav_pair_wav_branch() {
-    evaluate(&CorpusCase {
-        name: "containerless-raw-alaw-vs-wav-pair",
-        tier: Tier::BitExact,
-        expected_filename: "expected.wav",
-        raw_meta: None,
-    });
+    evaluate("containerless-raw-alaw-vs-wav-pair", Input::Wav);
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/g711/fixtures checkout"]
 fn corpus_containerless_raw_alaw_vs_wav_pair_raw_branch() {
-    // Raw branch — bypass `load_input`'s wav-first preference by
-    // assembling the stream directly from input.raw. Per the fixture
-    // notes: A-law, mono, 8000 Hz.
-    let dir = fixture_dir("containerless-raw-alaw-vs-wav-pair");
-    let raw_path = dir.join("input.raw");
-    let raw_bytes = match fs::read(&raw_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!(
-                "skip containerless-raw-alaw-vs-wav-pair raw branch: missing {} ({e})",
-                raw_path.display()
-            );
-            return;
-        }
-    };
-    let stream = G711Stream {
-        codec_alias: "pcm_alaw",
-        sample_rate: 8_000,
-        channels: 1,
-        payload: raw_bytes,
-    };
-    let expected_path = dir.join("expected_from_raw.wav");
-    let expected = match load_expected_pcm(&expected_path) {
-        Some(e) => e,
-        None => {
-            eprintln!(
-                "skip containerless-raw-alaw-vs-wav-pair raw branch: missing {}",
-                expected_path.display()
-            );
-            return;
-        }
-    };
-    let our_s16 = decode_stream(&stream).expect("alaw decoder");
-    let stats = compare_per_channel(&our_s16, &expected.bytes, stream.channels);
-    let mut total_n = 0usize;
-    let mut total_exact = 0usize;
-    let mut overall_max_abs = 0i32;
-    for (c, st) in stats.iter().enumerate() {
-        eprintln!(
-            "  ch{}: {} samples, {} exact ({:.4}%), RMS={:.3}, max |diff|={}",
-            c,
-            st.n,
-            st.exact,
-            st.pct(),
-            st.rms(),
-            st.max_abs_diff
-        );
-        total_n += st.n;
-        total_exact += st.exact;
-        overall_max_abs = overall_max_abs.max(st.max_abs_diff);
-    }
-    let overall_pct = if total_n == 0 {
-        100.0
-    } else {
-        total_exact as f64 / total_n as f64 * 100.0
-    };
-    let length_match = our_s16.len() == expected.bytes.len();
-    eprintln!(
-        "[BitExact] containerless-raw-alaw-vs-wav-pair (raw branch): {}/{} samples exact \
-         ({:.4}%), max |diff|={}, length-match={}",
-        total_exact, total_n, overall_pct, overall_max_abs, length_match
-    );
-    // r218: promoted from ReportOnly to BitExact — r217 confirmed the
-    // raw branch round-trips at 2000/2000 sample-exact (RMS 0.000,
-    // max |diff| 0). Any future divergence in either the bare-bytes
-    // dispatch path or the in-tree A-law LUT now fails CI.
-    assert!(
-        length_match,
-        "containerless-raw-alaw-vs-wav-pair (raw branch): length mismatch \
-         (our {} bytes, expected {} bytes)",
-        our_s16.len(),
-        expected.bytes.len()
-    );
-    assert_eq!(
-        total_exact, total_n,
-        "containerless-raw-alaw-vs-wav-pair (raw branch): not bit-exact \
-         (max |diff|={overall_max_abs}, {overall_pct:.4}% match)"
-    );
+    evaluate("containerless-raw-alaw-vs-wav-pair", Input::RawAlaw);
 }
