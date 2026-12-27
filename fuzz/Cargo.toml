@@ -101,7 +101,7 @@ cargo-fuzz = true
 #   path) and pinned byte-for-byte to the per-sample helper.
 [dependencies]
 libfuzzer-sys = "0.4"
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [dependencies.oxideav-g711]
 path = ".."
