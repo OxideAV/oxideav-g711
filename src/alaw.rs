@@ -2,14 +2,11 @@
 //! [`AlawDecoder`] / [`AlawEncoder`] implementing the `oxideav_core`
 //! traits. Each encoded byte carries exactly one S16 PCM sample.
 
-use oxideav_core::{
-    AudioFrame, CodecId, CodecParameters, Error, Frame, MediaType, Packet, Result, SampleFormat,
-    TimeBase,
-};
-use oxideav_core::{Decoder, Encoder};
-use std::collections::VecDeque;
-
+use crate::codec::{Decode, Encode};
 use crate::tables::{ALAW_DECODE, ALAW_DECODE_LE, ALAW_ENCODE, alaw_encode_arith};
+use oxideav_core::{
+    CodecId, CodecParameters, Decoder, Encoder, Frame, Packet, Result, SharedPacket,
+};
 
 /// Decode one A-law byte to a linear S16 sample. Direct LUT lookup
 /// against [`ALAW_DECODE`].
@@ -153,174 +150,74 @@ pub fn encode_slice_from_le_bytes(input: &[u8], output: &mut [u8]) {
 /// want a registry lookup may invoke this directly with `params`
 /// they constructed manually.
 pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
-    let channels = params.channels.unwrap_or(1);
-    if channels == 0 {
-        return Err(Error::unsupported(
-            "G.711 A-law decoder: channel count must be >= 1",
-        ));
-    }
-    Ok(Box::new(AlawDecoder {
-        codec_id: params.codec_id.clone(),
-        channels,
-        pending: None,
-        eof: false,
-    }))
+    Ok(Box::new(AlawDecoder(Decode::new(params)?)))
 }
 
-pub struct AlawDecoder {
-    codec_id: CodecId,
-    channels: u16,
-    pending: Option<Packet>,
-    eof: bool,
-}
+/// Interleaved S16 output from A-law packets.
+pub struct AlawDecoder(Decode);
 
 impl Decoder for AlawDecoder {
     fn codec_id(&self) -> &CodecId {
-        &self.codec_id
+        &self.0.output.codec_id
+    }
+
+    fn output_params(&self) -> Option<CodecParameters> {
+        Some(self.0.output.clone())
     }
 
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
-        if self.pending.is_some() {
-            return Err(Error::other(
-                "G.711 A-law decoder: call receive_frame before sending another packet",
-            ));
-        }
-        self.pending = Some(packet.clone());
-        Ok(())
+        self.0
+            .send(&packet.data, packet.pts, decode_slice_to_le_bytes)
+    }
+
+    fn send_shared_packet(&mut self, packet: SharedPacket) -> Result<()> {
+        self.0
+            .send(&packet.data, packet.pts, decode_slice_to_le_bytes)
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        let Some(pkt) = self.pending.take() else {
-            return if self.eof {
-                Err(Error::Eof)
-            } else {
-                Err(Error::NeedMore)
-            };
-        };
-        if pkt.data.is_empty() {
-            return Ok(Frame::Audio(AudioFrame {
-                samples: 0,
-                pts: pkt.pts,
-                data: vec![Vec::new()],
-            }));
-        }
-        let ch = self.channels as usize;
-        if pkt.data.len() % ch != 0 {
-            return Err(Error::invalid(format!(
-                "G.711 A-law decoder: packet length {} is not a multiple of channel count {ch}",
-                pkt.data.len()
-            )));
-        }
-        let samples_per_channel = pkt.data.len() / ch;
-        // r289 hot loop, extracted to the public batch helper in r406:
-        // index the pre-serialized little-endian byte-pair LUT and store
-        // the two bytes with one `copy_from_slice`, replacing the r236
-        // `[i16; 256]` load + per-iter `i16::to_le_bytes()` recomputation
-        // + two scalar stores. The LE LUT is byte-identical to
-        // `ALAW_DECODE` (it is built from it at compile time), so output
-        // is unchanged; the store collapses to a fixed-width 2-byte copy
-        // from `.rodata`. Measured ~+24% on the 8ch/48k decode row. The
-        // length invariant the helper asserts holds by construction
-        // (`out` is sized right here).
-        let mut out = vec![0u8; pkt.data.len() * 2];
-        decode_slice_to_le_bytes(&pkt.data, &mut out);
-        Ok(Frame::Audio(AudioFrame {
-            samples: samples_per_channel as u32,
-            pts: pkt.pts,
-            data: vec![out],
-        }))
+        self.0.receive()
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.eof = true;
+        self.0.eof = true;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.0.reset();
         Ok(())
     }
 }
 
-// -------------- encoder --------------
-
-/// Build a boxed [`Encoder`] for G.711 A-law with the given codec
-/// parameters. Direct-factory counterpart to [`make_decoder`].
+/// Build an A-law encoder for the requested PCM format (default S16).
 pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
-    let channels = params.channels.unwrap_or(1);
-    if channels == 0 {
-        return Err(Error::unsupported(
-            "G.711 A-law encoder: channel count must be >= 1",
-        ));
-    }
-    let sample_format = params.sample_format.unwrap_or(SampleFormat::S16);
-    if sample_format != SampleFormat::S16 {
-        return Err(Error::unsupported(format!(
-            "G.711 A-law encoder: input sample format {sample_format:?} not supported (need S16)"
-        )));
-    }
-    let sample_rate = params.sample_rate.unwrap_or(8_000);
-    let mut output = params.clone();
-    output.media_type = MediaType::Audio;
-    output.sample_format = Some(SampleFormat::S16);
-    output.channels = Some(channels);
-    output.sample_rate = Some(sample_rate);
-    output.codec_id = params.codec_id.clone();
-    Ok(Box::new(AlawEncoder {
-        output,
-        time_base: TimeBase::new(1, sample_rate as i64),
-        queue: VecDeque::new(),
-    }))
+    Ok(Box::new(AlawEncoder(Encode::new(params)?)))
 }
 
-pub struct AlawEncoder {
-    output: CodecParameters,
-    time_base: TimeBase,
-    queue: VecDeque<Packet>,
-}
+/// A-law output from packed or planar PCM.
+pub struct AlawEncoder(Encode);
 
 impl Encoder for AlawEncoder {
     fn codec_id(&self) -> &CodecId {
-        &self.output.codec_id
+        &self.0.output.codec_id
     }
 
     fn output_params(&self) -> &CodecParameters {
-        &self.output
+        &self.0.output
     }
 
     fn send_frame(&mut self, frame: &Frame) -> Result<()> {
-        let Frame::Audio(a) = frame else {
-            return Err(Error::invalid("G.711 A-law encoder: audio frames only"));
-        };
-        // Stream-level format/channels/sample_rate are now contractual via
-        // CodecParameters and validated at construction; per-frame checks
-        // disappear with the slim AudioFrame shape.
-        let bytes = a
-            .data
-            .first()
-            .ok_or_else(|| Error::invalid("G.711 A-law encoder: empty frame"))?;
-        if bytes.len() % 2 != 0 {
-            return Err(Error::invalid("G.711 A-law encoder: odd byte count"));
-        }
-        let n = bytes.len() / 2;
-        // r236 hot loop, extracted to the public batch helper in r406:
-        // pre-size the output, then zip the LE-S16 source pairs against
-        // the destination so the codegen sees a single slice-load +
-        // slice-store pair with no `Vec::push` bounds-check chain. The
-        // helper's length assert holds by construction — `out` is sized
-        // `bytes.len() / 2` and `bytes.len() % 2 == 0` was just
-        // validated above.
-        let mut out = vec![0u8; n];
-        encode_slice_from_le_bytes(bytes, &mut out);
-        let mut pkt = Packet::new(0, self.time_base, out);
-        pkt.pts = a.pts;
-        pkt.dts = a.pts;
-        pkt.duration = Some(a.samples as i64);
-        pkt.flags.keyframe = true;
-        self.queue.push_back(pkt);
-        Ok(())
+        self.0
+            .send(frame, encode_slice_from_le_bytes, encode_sample)
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
-        self.queue.pop_front().ok_or(Error::NeedMore)
+        self.0.receive()
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.0.eof = true;
         Ok(())
     }
 }

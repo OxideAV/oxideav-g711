@@ -12,12 +12,13 @@
 //! yields one S16 PCM sample on output, and vice versa. The spec defines
 //! G.711 at 8 kHz mono but the implementation is stateless per sample and
 //! therefore works at any sample rate and any interleaved channel count
-//! the caller provides.
+//! the caller provides. Encoders accept packed or planar integer and
+//! floating-point PCM. Decoders return interleaved S16.
 //!
 //! # Algorithm
 //!
 //! Decoding uses a compile-time 256-entry lookup table generated from the
-//! ITU-T G.711 bit layout (see [`tables`]). Encoding is arithmetic: sign
+//! ITU-T G.711 bit layout (see [`tables`]). Encoding uses tables built from sign
 //! extraction → bias + segment search → mantissa extraction → on-wire
 //! inversion. There is no signal processing state, so each byte /sample
 //! is independent and packets may be arbitrary-length.
@@ -47,6 +48,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod alaw;
+mod codec;
 pub mod mulaw;
 #[doc(hidden)]
 pub mod tables;
@@ -76,6 +78,7 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
     // cleanly. The canonical alias carries the WAVEFORMATEX tag claim.
     for (idx, alias) in MULAW_ALIASES.iter().enumerate() {
         let caps = CodecCapabilities::audio("g711_mulaw_sw")
+            .with_sample_formats(codec::INPUT_FORMATS.to_vec())
             .with_lossy(true)
             .with_intra_only(true);
         let mut info = CodecInfo::new(CodecId::new(*alias))
@@ -92,6 +95,7 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
     // A-law: same story.
     for (idx, alias) in ALAW_ALIASES.iter().enumerate() {
         let caps = CodecCapabilities::audio("g711_alaw_sw")
+            .with_sample_formats(codec::INPUT_FORMATS.to_vec())
             .with_lossy(true)
             .with_intra_only(true);
         let mut info = CodecInfo::new(CodecId::new(*alias))

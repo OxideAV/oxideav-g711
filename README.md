@@ -44,10 +44,13 @@ let Frame::Audio(a) = dec.receive_frame()? else { unreachable!() };
 # Ok::<(), oxideav_core::Error>(())
 ```
 
-Encoder is symmetric — build with `ctx.codecs.first_encoder(&params)`,
-feed `Frame::Audio` with S16 PCM, get companded `Packet`s back. One
-output byte per input S16 sample, preserving interleave order across
-channels.
+Set `CodecParameters::sample_format` before calling
+`ctx.codecs.first_encoder(&params)`. Both encoders accept S16 (default),
+S8, U8, S24, S32, F32 and F64, including all planar variants defined by
+`oxideav-core`. They quantize to S16, interleave channels and compand
+directly into the packet. Floating-point ±1 maps to full scale with
+saturation, and NaN maps to silence. Each plane must contain exactly
+the declared number of samples.
 
 ### Codec IDs
 
@@ -56,7 +59,7 @@ channels.
 
 ### Channels and sample rate
 
-Both variants accept any channel count ≥ 1 and any sample rate. The
+Both variants accept any channel count ≥ 1 and any positive sample rate. The
 packet-to-frame mapping assumes interleaved bytes in the same order as
 the S16 PCM: `ch0 ch1 … chN ch0 ch1 …`. Decoder packets whose length
 is not a multiple of the channel count are rejected.
